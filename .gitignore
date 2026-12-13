@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.env
+workspace/
+memory.db
+reference/
+.DS_Store
