@@ -20,6 +20,7 @@ import operator
 from typing import Annotated, TypedDict
 
 from langgraph.errors import GraphRecursionError
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
@@ -83,6 +84,9 @@ def build_planner(store):
     def execute_task(state: PlanState) -> dict:
         index, tasks = state["current"], state["tasks"]
         task = tasks[index]
+        # Note: after an approval pause, this node runs again from the top,
+        # so this header prints a second time. The task agent inside resumes
+        # where it paused (it does not redo its earlier steps).
         print(f"\n========== TASK {index + 1}/{len(tasks)}: {task} ==========")
         previous = "\n\n".join(f"TASK: {r['task']}\nRESULT: {r['result']}" for r in state["results"])
         prompt = TASK_PROMPT.format(
@@ -134,4 +138,6 @@ def build_planner(store):
     graph.add_edge("plan", "execute_task")
     graph.add_conditional_edges("execute_task", next_step, ["execute_task", "finish"])
     graph.add_edge("finish", END)
-    return graph.compile(store=store, name="planner")
+    # The checkpointer lets the planner pause (interrupt) inside a task and
+    # resume later. Each /plan run uses its own thread_id.
+    return graph.compile(store=store, checkpointer=InMemorySaver(), name="planner")

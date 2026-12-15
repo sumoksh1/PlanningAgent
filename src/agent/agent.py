@@ -15,7 +15,13 @@ LangGraph concept — store: passed to create_agent, it is reachable from
 tools (runtime.store) and middleware (request.runtime.store / runtime.store),
 shared by every thread. We use it for long-term memory (see memory.py).
 
+LangGraph concept — interrupt: `interrupt(value)` pauses the graph mid-run and
+hands `value` to the app. The paused state is saved by the checkpointer. The
+app resumes with `Command(resume=answer)`; the paused node then runs again
+from its start, and this time `interrupt(...)` returns `answer`.
+
 Middleware = our own code hooked into the prebuilt graph:
+  - ask_approval pauses for a human yes/no before risky tools
   - tool_errors_to_model wraps each tool call
   - recall_memories rebuilds the system prompt before each model call
   - save_memories runs once after the whole request is finished
@@ -26,6 +32,8 @@ from langchain.agents.middleware import after_agent, dynamic_prompt, wrap_tool_c
 from langchain.messages import HumanMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphBubbleUp
+from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from agent.config import GEMINI_API_KEY, MODEL, SYSTEM_PROMPT
@@ -60,6 +68,9 @@ def make_model():
     )
 
 
+# Tools that need a human "yes" before they run.
+NEEDS_APPROVAL = {"write_file", "delete_memory"}
+
 # Separate model call that returns a MemoryExtraction object (structured output).
 _extractor = make_model().with_structured_output(MemoryExtraction)
 
@@ -81,6 +92,10 @@ def tool_errors_to_model(request, handler):
     """
     try:
         return handler(request)
+    except GraphBubbleUp:
+        # LangGraph's own control signals (e.g. an interrupt) must pass
+        # through untouched, or the graph could never pause.
+        raise
     except Exception as e:
         return ToolMessage(
             content=f"{type(e).__name__}: {e}",
@@ -88,6 +103,24 @@ def tool_errors_to_model(request, handler):
             name=request.tool_call["name"],
             status="error",
         )
+
+
+@wrap_tool_call
+def ask_approval(request, handler):
+    """Pause and ask the human before a risky tool runs."""
+    call = request.tool_call
+    if call["name"] not in NEEDS_APPROVAL:
+        return handler(request)
+    # First run: pauses here. After resume: returns the human's answer.
+    answer = interrupt({"tool": call["name"], "args": call["args"]})
+    if answer == "approve":
+        return handler(request)
+    return ToolMessage(
+        content="The user rejected this action, so it was NOT done. Do not retry it; tell the user.",
+        tool_call_id=call["id"],
+        name=call["name"],
+        status="error",
+    )
 
 
 @dynamic_prompt
@@ -135,9 +168,12 @@ def build_agent(store, for_tasks: bool = False):
 
     for_tasks=True builds the copy used inside the planner graph: no
     save_memories hook (the planner saves once, from the original request)
-    and no checkpointer, so every task starts with a fresh message list.
+    and no checkpointer of its own, so every task starts with a fresh
+    message list. (It borrows the planner's checkpointer while it runs,
+    which is what lets an interrupt inside a task pause the whole plan.)
     """
-    middleware = [tool_errors_to_model, recall_memories]
+    # Order matters: ask_approval is outermost, so a rejected call never runs.
+    middleware = [ask_approval, tool_errors_to_model, recall_memories]
     if not for_tasks:
         middleware.append(save_memories)
     return create_agent(

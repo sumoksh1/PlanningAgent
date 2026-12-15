@@ -1,4 +1,4 @@
-"""Command-line loop (steps 3-5: streaming, long-term memory, planning).
+"""Command-line loop (steps 3-6: streaming, memory, planning, approvals).
 
 LangGraph concept — streaming: `agent.stream(...)` runs the same graph as
 `invoke`, but yields results while it runs. We ask for two stream modes:
@@ -14,6 +14,7 @@ import uuid
 
 from langchain.messages import AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
+from langgraph.types import Command
 
 from agent.agent import build_agent
 from agent.config import RECURSION_LIMIT
@@ -66,34 +67,60 @@ class StreamPrinter:
                 self.printing_text = False
 
 
-def run_streaming(agent, request, config):
-    """Direct mode: run one request through the ReAct agent, printing live."""
+def ask_human(request: dict) -> str:
+    """Show a paused tool call and ask for approval."""
+    print(f"\n[approval] {request['tool']}  args={request['args']}")
+    try:
+        reply = input("Allow? (y/n): ").strip().lower()
+    except EOFError:
+        reply = "n"
+    return "approve" if reply in ("y", "yes") else "reject"
+
+
+def run_graph(graph, graph_input, config, subgraphs=False):
+    """Stream a graph, printing live, and handle approval pauses.
+
+    If the graph pauses (interrupt), the stream ends with an "__interrupt__"
+    update. We ask the human, then stream again with Command(resume=...):
+    same graph, same thread_id, so it continues from where it paused.
+    The loop repeats until a run finishes with no pause.
+
+    With subgraphs=True, items are (namespace, mode, data); namespace is ()
+    for the outer graph and non-empty for events from inside a subgraph.
+    """
     printer = StreamPrinter()
-    for mode, data in agent.stream(
-        {"messages": [{"role": "user", "content": request}]},
-        config=config,
-        stream_mode=["updates", "messages"],
-    ):
-        printer.handle(mode, data)
+    while True:
+        pending = {}  # interrupt id -> what it asks about
+        for item in graph.stream(
+            graph_input, config=config, stream_mode=["updates", "messages"], subgraphs=subgraphs
+        ):
+            namespace, mode, data = item if subgraphs else ((), *item)
+            if mode == "updates" and "__interrupt__" in data:
+                for pause in data["__interrupt__"]:
+                    pending[pause.id] = pause.value
+                continue
+            if subgraphs and not namespace:
+                continue  # the planner's own nodes print their progress themselves
+            printer.handle(mode, data)
+        if not pending:
+            return
+        # One answer per pause, matched by id (the model may ask for two
+        # risky tools at once).
+        graph_input = Command(resume={pause_id: ask_human(value) for pause_id, value in pending.items()})
+
+
+def run_streaming(agent, request, config):
+    """Direct mode: run one request through the ReAct agent."""
+    run_graph(agent, {"messages": [{"role": "user", "content": request}]}, config)
 
 
 def run_plan(planner, request):
-    """Plan mode: run the planner graph.
+    """Plan mode: run the planner graph on its own new thread.
 
     subgraphs=True also streams events from INSIDE the task agent, so you see
-    each task's tool calls live. Items then arrive as (namespace, mode, data);
-    namespace is () for the planner itself and non-empty inside the subgraph.
-    The planner's own nodes print their progress themselves.
+    each task's tool calls live.
     """
-    printer = StreamPrinter()
-    for namespace, mode, data in planner.stream(
-        {"request": request, "results": []},
-        config={"recursion_limit": RECURSION_LIMIT},
-        stream_mode=["updates", "messages"],
-        subgraphs=True,
-    ):
-        if namespace:  # events from inside the task agent
-            printer.handle(mode, data)
+    run_graph(planner, {"request": request, "results": []}, new_thread_config(), subgraphs=True)
 
 
 def new_thread_config():
